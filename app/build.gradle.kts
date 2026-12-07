@@ -14,7 +14,10 @@ plugins {
 
 android {
 
-    val SUPPORTED_ABIS = setOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64")
+    // Local builds can limit ABIs for speed, e.g. -Pabis=arm64-v8a (one APK, no splits)
+    val abiOverride = (project.findProperty("abis") as String?)
+        ?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() }?.toSet()
+    val SUPPORTED_ABIS = abiOverride ?: setOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64")
     compileSdk = AndroidConfig.compileSdk
     project.setProperty("archivesBaseName", "RootlessJamesDSP-v${AndroidConfig.versionName}")
 
@@ -160,7 +163,8 @@ android {
     // Export multiple CPU architecture split apks
     splits {
         abi {
-            isEnable = true
+            // With an ABI override, ndk.abiFilters alone yields one APK; AGP rejects both together
+            isEnable = abiOverride == null
             reset()
             include(*SUPPORTED_ABIS.toTypedArray())
             isUniversalApk = true
