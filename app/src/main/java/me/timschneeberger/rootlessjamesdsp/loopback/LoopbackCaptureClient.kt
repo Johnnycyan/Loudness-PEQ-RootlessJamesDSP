@@ -195,7 +195,7 @@ class LoopbackCaptureClient(private val context: Context) {
             .version(VERSION)
 
     private companion object {
-        const val VERSION = 7
+        const val VERSION = 8
         const val ERROR_START_FAILED = 1
         const val ERROR_SERVICE_DISCONNECTED = 100
     }
@@ -220,6 +220,12 @@ class LoopbackPcmSource {
 
     val droppedBlockCount: Long
         get() = synchronized(lock) { droppedBlocks }
+
+    /** Interleaved samples received but not yet read. */
+    val queuedSamples: Int
+        get() = synchronized(lock) {
+            queue.sumOf { it.size } + (remainder?.let { it.size - remainderOffset } ?: 0)
+        }
 
     /** Binder path: reuse consumed blocks instead of allocating a ShortArray every 20 ms. */
     fun offer(pcm: ByteArray) {

@@ -12,10 +12,23 @@
 #include "EelVmVariable.h"
 #include "biquad/ParametricEqProcessor.h"
 #include "loudness/LoudnessCorrectionProcessor.h"
+#include "AudioProfiler.h"
 
 extern "C" {
 #include "../EELStdOutExtension.h"
 #include <jdsp_header.h>
+}
+
+static_assert((int)PROF_OUTPUT_GAIN == (int)JDSP_STAGE_OUTPUT_GAIN,
+              "ProfStage core ids must match the library's JdspStage ids");
+
+/* profileHook target: the core chain reports its stages here. */
+static void coreStageTimed(void*, int stage, uint64_t ns)
+{
+    if (stage == JDSP_STAGE_LIMITER)
+        audioProfiler().add(PROF_LIMITER, ns);
+    else if (stage >= 0 && stage <= JDSP_STAGE_OUTPUT_GAIN)
+        audioProfiler().add(stage, ns);
 }
 
 // C interop
@@ -162,6 +175,9 @@ Java_me_timschneeberger_rootlessjamesdsp_interop_JamesDspWrapper_alloc(JNIEnv *e
         return 2;
     }
 
+    // Post gain + limiter run after the wrapper's post chain (processChainFloat),
+    // so they are the last stage of the whole chain
+    _dsp->deferOutputControl = 1;
     self->dsp = _dsp;
 
     LOGD("JamesDspWrapper::ctor: memory allocated at %lx", (long)self);
@@ -289,15 +305,90 @@ static bool extrasActive(const JamesDspWrapper* wrapper)
 static void extrasProcess(const JamesDspWrapper* wrapper, float* data, size_t frames)
 {
     if (wrapper->fetCompressor && wrapper->fetCompressor->enabled)
-        fet_compressor_process_interleaved(wrapper->fetCompressor, data, frames);
+        PROF_TIMED(PROF_FET_COMP, fet_compressor_process_interleaved(wrapper->fetCompressor, data, frames));
     if (wrapper->cure && wrapper->cure->enabled)
-        cure_process_interleaved(wrapper->cure, data, frames);
+        PROF_TIMED(PROF_CURE, cure_process_interleaved(wrapper->cure, data, frames));
     if (wrapper->fieldSurround && wrapper->fieldSurround->enabled)
-        field_surround_process_interleaved(wrapper->fieldSurround, data, frames);
+        PROF_TIMED(PROF_FIELD_SURROUND, field_surround_process_interleaved(wrapper->fieldSurround, data, frames));
     if (wrapper->viperClarity && wrapper->viperClarity->enabled)
-        viper_clarity_process_interleaved(wrapper->viperClarity, data, frames);
+        PROF_TIMED(PROF_CLARITY, viper_clarity_process_interleaved(wrapper->viperClarity, data, frames));
     if (wrapper->viperAgc && wrapper->viperAgc->enabled)
-        viper_agc_process_interleaved(wrapper->viperAgc, data, frames);
+        PROF_TIMED(PROF_AGC, viper_agc_process_interleaved(wrapper->viperAgc, data, frames));
+}
+
+/* Time-domain post chain after the JamesDSP core, in this order: PEQ ->
+ * Dynamic EQ -> ViPER extras -> Tape -> Loudness (must see the corrected
+ * signal) -> LUFS targeting on the final program. Dynamic EQ and Tape are
+ * also called while disabled until their fade-out has drained. */
+static bool postChainActive(const JamesDspWrapper* wrapper)
+{
+    return (wrapper->parametricEq && wrapper->parametricEq->isEnabled()) ||
+           (wrapper->dynamicEq && dynamicEq_is_active(wrapper->dynamicEq)) ||
+           extrasActive(wrapper) ||
+           (wrapper->tape && tape_is_active(wrapper->tape)) ||
+           (wrapper->loudnessCorrection && wrapper->loudnessCorrection->isEnabled()) ||
+           (wrapper->lufsNormalizer && wrapper->lufsNormalizer->enabled);
+}
+
+static void postChainProcess(const JamesDspWrapper* wrapper, float* data, size_t frames)
+{
+    if (wrapper->parametricEq && wrapper->parametricEq->isEnabled())
+        PROF_TIMED(PROF_PEQ, wrapper->parametricEq->processInterleaved(data, frames));
+    if (wrapper->dynamicEq && dynamicEq_is_active(wrapper->dynamicEq))
+        PROF_TIMED(PROF_DYNAMIC_EQ, dynamicEq_process_interleaved(wrapper->dynamicEq, data, frames));
+    if (extrasActive(wrapper))
+        extrasProcess(wrapper, data, frames);
+    if (wrapper->tape && tape_is_active(wrapper->tape))
+        PROF_TIMED(PROF_TAPE, tape_process_interleaved(wrapper->tape, data, frames));
+    if (wrapper->loudnessCorrection && wrapper->loudnessCorrection->isEnabled())
+        PROF_TIMED(PROF_LOUDNESS, wrapper->loudnessCorrection->processInterleaved(data, frames));
+    if (wrapper->lufsNormalizer && wrapper->lufsNormalizer->enabled)
+        PROF_TIMED(PROF_LUFS, lufs_normalizer_process_interleaved(wrapper->lufsNormalizer, data, frames));
+}
+
+/*
+ * Full chain on float: core -> post chain -> post gain + limiter. The limiter
+ * runs last (deferOutputControl), so nothing after it can push a peak over
+ * full scale.
+ */
+static void processChainFloat(JamesDspWrapper* wrapper, JamesDSPLib* dsp, float* in, float* out, size_t frames)
+{
+    PROF_TIMED(PROF_CORE_TOTAL, dsp->processFloatMultiplexd(dsp, in, out, frames));
+    postChainProcess(wrapper, out, frames);
+    JamesDSPOutputControl(dsp, out, frames);
+}
+
+/*
+ * PCM16: the whole chain runs in float on a retained scratch buffer and is
+ * converted back once. Letting the core convert to 16-bit itself would clamp
+ * any peak the deferred limiter has not seen yet.
+ */
+static void processChainInt16(JamesDspWrapper* wrapper, JamesDSPLib* dsp, const short* in, short* out, size_t frames)
+{
+    if (wrapper->pcm16Scratch.size() < frames * 2)
+        wrapper->pcm16Scratch.resize(frames * 2);
+    float* tmp = wrapper->pcm16Scratch.data();
+    for (size_t i = 0; i < frames * 2; ++i)
+        tmp[i] = (float)(in[i]) / 32768.0f;
+    processChainFloat(wrapper, dsp, tmp, tmp, frames);
+    for (size_t i = 0; i < frames * 2; ++i)
+    {
+        float v = tmp[i] * 32768.0f;
+        if (v > 32767.0f) v = 32767.0f;
+        if (v < -32768.0f) v = -32768.0f;
+        out[i] = (short)v;
+    }
+}
+
+/* Counts one processed block and its whole-call time. */
+static void profileBlock(uint64_t startNs, size_t frames)
+{
+    auto& p = audioProfiler();
+    if (!p.enabled.load(std::memory_order_relaxed))
+        return;
+    p.add(PROF_NATIVE_TOTAL, AudioProfiler::now() - startNs);
+    p.blocks.fetch_add(1, std::memory_order_relaxed);
+    p.frames.fetch_add(frames, std::memory_order_relaxed);
 }
 
 extern "C"
@@ -317,55 +408,17 @@ Java_me_timschneeberger_rootlessjamesdsp_interop_JamesDspWrapper_processInt16(JN
        inputLength > inputArrayLength - offset || outputArrayLength < inputLength)
         return;
 
+    const uint64_t start = AudioProfiler::now();
+    const size_t frames = inputLength / 2;
     if (env->IsSameObject(inputObj, outputObj))
     {
         auto input = env->GetShortArrayElements(inputObj, nullptr);
         if(input == nullptr)
             return;
-        dsp->processInt16Multiplexd(dsp, input + offset, input + offset, inputLength / 2);
-
-        // In-place path: the DSP output lives at input[offset..], so the PEQ,
-        // Dynamic EQ and loudness chain must process that same region, not the
-        // buffer start.
-        const bool peqEnabled = wrapper->parametricEq && wrapper->parametricEq->isEnabled();
-        /* The module is called even when disabled: it needs the block to
-         * finish its click-free fade-out. It fast-paths when fully off. */
-        const bool deqActive = wrapper->dynamicEq && dynamicEq_is_active(wrapper->dynamicEq);
-        const bool loudEnabled = wrapper->loudnessCorrection && wrapper->loudnessCorrection->isEnabled();
-        const bool lufsEnabled = wrapper->lufsNormalizer && wrapper->lufsNormalizer->enabled;
-        const bool extrasOn = extrasActive(wrapper);
-        /* Tape is called while enabled and while draining its fade-out. */
-        const bool tapeOn = wrapper->tape && tape_is_active(wrapper->tape);
-        if (peqEnabled || deqActive || loudEnabled || lufsEnabled || extrasOn || tapeOn)
-        {
-            size_t frames = inputLength / 2;
-            if (wrapper->pcm16Scratch.size() < frames * 2)
-                wrapper->pcm16Scratch.resize(frames * 2);
-            auto& tmp = wrapper->pcm16Scratch;
-            for (size_t i = 0; i < frames * 2; ++i)
-                tmp[i] = (float)(input[offset + i]) / 32768.0f;
-            if (peqEnabled)
-                wrapper->parametricEq->processInterleaved(tmp.data(), frames);
-            if (deqActive)
-                dynamicEq_process_interleaved(wrapper->dynamicEq, tmp.data(), frames);
-            if (extrasOn)
-                extrasProcess(wrapper, tmp.data(), frames);
-            if (tapeOn)
-                tape_process_interleaved(wrapper->tape, tmp.data(), frames);
-            if (loudEnabled)
-                wrapper->loudnessCorrection->processInterleaved(tmp.data(), frames);
-            if (lufsEnabled)
-                lufs_normalizer_process_interleaved(wrapper->lufsNormalizer, tmp.data(), frames);
-            for (size_t i = 0; i < frames * 2; ++i)
-            {
-                float v = tmp[i] * 32768.0f;
-                if (v > 32767.0f) v = 32767.0f;
-                if (v < -32768.0f) v = -32768.0f;
-                input[offset + i] = (short)v;
-            }
-        }
-
+        // In-place path: the output lives at input[offset..]
+        processChainInt16(wrapper, dsp, input + offset, input + offset, frames);
         env->ReleaseShortArrayElements(inputObj, input, 0);
+        profileBlock(start, frames);
         return;
     }
 
@@ -380,56 +433,30 @@ Java_me_timschneeberger_rootlessjamesdsp_interop_JamesDspWrapper_processInt16(JN
     // DSP пишет в output[0..], поэтому PEQ и loudness тоже должны
     // читать/писать с начала буфера. Раньше использовался offsetIdx * 2,
     // что при offset > 0 приводило к обработке мусора и пропуску начала.
-    dsp->processInt16Multiplexd(dsp, input + offset, output, inputLength / 2);
-
-    // Apply the time-domain chain (PEQ, Dynamic EQ, loudness) on the int16
-    // path via a float conversion.
-    const bool peqEnabled = wrapper->parametricEq && wrapper->parametricEq->isEnabled();
-    /* Called while disabled too, so the fade-out can finish. */
-    const bool deqActive = wrapper->dynamicEq && dynamicEq_is_active(wrapper->dynamicEq);
-    const bool loudEnabled = wrapper->loudnessCorrection && wrapper->loudnessCorrection->isEnabled();
-    const bool lufsEnabled = wrapper->lufsNormalizer && wrapper->lufsNormalizer->enabled;
-    const bool extrasOn = extrasActive(wrapper);
-    /* Tape is called while enabled and while draining its fade-out. */
-    const bool tapeOn = wrapper->tape && tape_is_active(wrapper->tape);
-    if (peqEnabled || deqActive || loudEnabled || lufsEnabled || extrasOn || tapeOn)
-    {
-        size_t frames = inputLength / 2;
-        if (wrapper->pcm16Scratch.size() < frames * 2)
-            wrapper->pcm16Scratch.resize(frames * 2);
-        auto& tmp = wrapper->pcm16Scratch;
-        for (size_t i = 0; i < frames * 2; ++i)
-            tmp[i] = (float)(output[i]) / 32768.0f;
-        if (peqEnabled)
-            wrapper->parametricEq->processInterleaved(tmp.data(), frames);
-        if (deqActive)
-            dynamicEq_process_interleaved(wrapper->dynamicEq, tmp.data(), frames);
-        if (extrasOn)
-            extrasProcess(wrapper, tmp.data(), frames);
-        if (tapeOn)
-            tape_process_interleaved(wrapper->tape, tmp.data(), frames);
-        if (loudEnabled)
-            wrapper->loudnessCorrection->processInterleaved(tmp.data(), frames);
-        if (lufsEnabled)
-            lufs_normalizer_process_interleaved(wrapper->lufsNormalizer, tmp.data(), frames);
-        for (size_t i = 0; i < frames * 2; ++i)
-        {
-            float v = tmp[i] * 32768.0f;
-            if (v > 32767.0f) v = 32767.0f;
-            if (v < -32768.0f) v = -32768.0f;
-            output[i] = (short)v;
-        }
-    }
+    processChainInt16(wrapper, dsp, input + offset, output, frames);
 
     env->ReleaseShortArrayElements(inputObj, input, JNI_ABORT);
     env->ReleaseShortArrayElements(outputObj, output, 0);
+    profileBlock(start, frames);
 }
+
+/*
+ * The integer entry points (unused by the rootless service) skip the wrapper's
+ * post chain, so the core keeps its own limiter for the duration of the call.
+ */
+struct CoreLimiterScope
+{
+    JamesDSPLib* dsp;
+    explicit CoreLimiterScope(JamesDSPLib* d) : dsp(d) { dsp->deferOutputControl = 0; }
+    ~CoreLimiterScope() { dsp->deferOutputControl = 1; }
+};
 
 extern "C"
 JNIEXPORT void JNICALL
 Java_me_timschneeberger_rootlessjamesdsp_interop_JamesDspWrapper_processInt32(JNIEnv *env, jobject obj, jlong self, jintArray inputObj, jintArray outputObj, jint offset, jint size)
 {
     DECLARE_DSP_V
+    CoreLimiterScope coreLimiter(dsp);
 
     if(inputObj == nullptr || outputObj == nullptr)
         return;
@@ -473,6 +500,7 @@ Java_me_timschneeberger_rootlessjamesdsp_interop_JamesDspWrapper_processInt24Pac
 
     // Return inputObj if DECLARE failed
     DECLARE_DSP(inputObj)
+    CoreLimiterScope coreLimiter(dsp);
 
     auto inputLength = env->GetArrayLength(inputObj);
     /* BUG-12: the multiplexed PCM24 entry point takes a FRAME count.
@@ -508,6 +536,7 @@ Java_me_timschneeberger_rootlessjamesdsp_interop_JamesDspWrapper_processInt8U24(
 {
     // Return inputObj if DECLARE failed
     DECLARE_DSP(inputObj)
+    CoreLimiterScope coreLimiter(dsp);
 
     auto inputLength = env->GetArrayLength(inputObj);
     auto outputObj = env->NewIntArray(inputLength);
@@ -537,35 +566,17 @@ Java_me_timschneeberger_rootlessjamesdsp_interop_JamesDspWrapper_processFloat(JN
        inputLength > inputArrayLength - offset || outputArrayLength < inputLength)
         return;
 
+    const uint64_t start = AudioProfiler::now();
+    const size_t frames = inputLength / 2;
     if (env->IsSameObject(inputObj, outputObj))
     {
         auto input = env->GetFloatArrayElements(inputObj, nullptr);
         if(input == nullptr)
             return;
-        dsp->processFloatMultiplexd(dsp, input + offset, input + offset, inputLength / 2);
-
-        // In-place path: the DSP output lives at input[offset..], so the PEQ,
-        // Dynamic EQ and loudness chain must process that same region.
-        if (wrapper->parametricEq && wrapper->parametricEq->isEnabled())
-            wrapper->parametricEq->processInterleaved(input + offset, inputLength / 2);
-
-        if (wrapper->dynamicEq)
-            dynamicEq_process_interleaved(wrapper->dynamicEq, input + offset, inputLength / 2);
-
-        if (extrasActive(wrapper))
-            extrasProcess(wrapper, input + offset, inputLength / 2);
-
-        /* Tape is called while enabled and while draining its fade-out. */
-        if (wrapper->tape && tape_is_active(wrapper->tape))
-            tape_process_interleaved(wrapper->tape, input + offset, inputLength / 2);
-
-        if (wrapper->loudnessCorrection && wrapper->loudnessCorrection->isEnabled())
-            wrapper->loudnessCorrection->processInterleaved(input + offset, inputLength / 2);
-
-        if (wrapper->lufsNormalizer && wrapper->lufsNormalizer->enabled)
-            lufs_normalizer_process_interleaved(wrapper->lufsNormalizer, input + offset, inputLength / 2);
-
+        // In-place path: the output lives at input[offset..]
+        processChainFloat(wrapper, dsp, input + offset, input + offset, frames);
         env->ReleaseFloatArrayElements(inputObj, input, 0);
+        profileBlock(start, frames);
         return;
     }
 
@@ -581,44 +592,101 @@ Java_me_timschneeberger_rootlessjamesdsp_interop_JamesDspWrapper_processFloat(JN
     // DSP пишет в output[0..], поэтому PEQ и loudness тоже должны
     // читать/писать с начала буфера. Раньше использовался offset * 2,
     // что при offset > 0 приводило к обработке мусора и пропуску начала.
-    dsp->processFloatMultiplexd(dsp, input + offset, output, inputLength / 2);
-
-    // Apply the time-domain chain after the main DSP chain: PEQ first, then
-    // Dynamic EQ, then loudness (which must see the corrected signal), then
-    // LUFS targeting on the final program.
-    if (wrapper->parametricEq && wrapper->parametricEq->isEnabled())
-    {
-        wrapper->parametricEq->processInterleaved(output, inputLength / 2);
-    }
-
-    if (wrapper->dynamicEq)
-    {
-        dynamicEq_process_interleaved(wrapper->dynamicEq, output, inputLength / 2);
-    }
-
-    if (extrasActive(wrapper))
-    {
-        extrasProcess(wrapper, output, inputLength / 2);
-    }
-
-    /* Tape is called while enabled and while draining its fade-out. */
-    if (wrapper->tape && tape_is_active(wrapper->tape))
-    {
-        tape_process_interleaved(wrapper->tape, output, inputLength / 2);
-    }
-
-    if (wrapper->loudnessCorrection && wrapper->loudnessCorrection->isEnabled())
-    {
-        wrapper->loudnessCorrection->processInterleaved(output, inputLength / 2);
-    }
-
-    if (wrapper->lufsNormalizer && wrapper->lufsNormalizer->enabled)
-    {
-        lufs_normalizer_process_interleaved(wrapper->lufsNormalizer, output, inputLength / 2);
-    }
+    processChainFloat(wrapper, dsp, input + offset, output, frames);
 
     env->ReleaseFloatArrayElements(inputObj, input, JNI_ABORT);
     env->ReleaseFloatArrayElements(outputObj, output, 0);
+    profileBlock(start, frames);
+}
+
+extern "C"
+JNIEXPORT void JNICALL
+Java_me_timschneeberger_rootlessjamesdsp_interop_JamesDspWrapper_setProfiling(JNIEnv *env, jobject obj, jlong self, jboolean enable)
+{
+    DECLARE_DSP_V
+    auto& p = audioProfiler();
+    if (enable)
+    {
+        for (int i = 0; i < PROF_STAGE_COUNT; ++i)
+        {
+            p.sumNs[i].store(0, std::memory_order_relaxed);
+            p.maxNs[i].store(0, std::memory_order_relaxed);
+        }
+        p.blocks.store(0, std::memory_order_relaxed);
+        p.frames.store(0, std::memory_order_relaxed);
+        p.enabled.store(true, std::memory_order_relaxed);
+        dsp->profileCtx = nullptr;
+        __atomic_store_n(&dsp->profileHook, coreStageTimed, __ATOMIC_RELEASE);
+    }
+    else
+    {
+        p.enabled.store(false, std::memory_order_relaxed);
+        __atomic_store_n(&dsp->profileHook, (void (*)(void*, int, uint64_t))nullptr, __ATOMIC_RELEASE);
+    }
+}
+
+/*
+ * Drains the profiling window. Layout:
+ *   [0] blocks, [1] frames, [2] engine sample rate,
+ *   [3] graphic EQ added delay in samples (linear phase only), [4] core chain timed (0/1),
+ *   then per stage (ProfStage order): sumNs, maxNs, enabled (0/1).
+ */
+extern "C"
+JNIEXPORT jdoubleArray JNICALL
+Java_me_timschneeberger_rootlessjamesdsp_interop_JamesDspWrapper_takeProfile(JNIEnv *env, jobject obj, jlong self)
+{
+    DECLARE_DSP(nullptr)
+    auto& p = audioProfiler();
+
+    const int header = 5;
+    std::vector<double> out(header + PROF_STAGE_COUNT * 3, 0.0);
+    out[0] = (double)p.blocks.exchange(0);
+    out[1] = (double)p.frames.exchange(0);
+    out[2] = dsp->fs;
+    out[3] = dsp->arbMag.linearPhase ? dsp->arbMag.instance.filterLen / 2.0 : 0.0;
+    out[4] = dsp->profileHook != nullptr ? 1.0 : 0.0;
+
+    const bool enabled[PROF_STAGE_COUNT] = {
+        dsp->tubeEnabled != 0,
+        dsp->nosR2REnabled != 0,
+        dsp->harmonicExpanderEnabled != 0,
+        dsp->subHarmonicExpanderEnabled != 0,
+        dsp->compEnabled != 0,
+        dsp->bassBoostEnabled != 0,
+        dsp->equalizerEnabled != 0,
+        dsp->arbitraryMagEnabled != 0,
+        dsp->convolverEnabled != 0 && dsp->conv.process != nullptr,
+        dsp->ddcEnabled != 0,
+        dsp->liveprogEnabled != 0,
+        dsp->crossfeedEnabled != 0,
+        dsp->sterEnhEnabled != 0,
+        dsp->reverbEnabled != 0,
+        true, // smooth volume gain always runs
+        wrapper->parametricEq && wrapper->parametricEq->isEnabled(),
+        wrapper->dynamicEq && dynamicEq_is_active(wrapper->dynamicEq),
+        wrapper->fetCompressor && wrapper->fetCompressor->enabled,
+        wrapper->cure && wrapper->cure->enabled,
+        wrapper->fieldSurround && wrapper->fieldSurround->enabled,
+        wrapper->viperClarity && wrapper->viperClarity->enabled,
+        wrapper->viperAgc && wrapper->viperAgc->enabled,
+        wrapper->tape && tape_is_active(wrapper->tape),
+        wrapper->loudnessCorrection && wrapper->loudnessCorrection->isEnabled(),
+        wrapper->lufsNormalizer && wrapper->lufsNormalizer->enabled,
+        dsp->outputControlEnabled != 0,
+        true,
+        true,
+    };
+    for (int i = 0; i < PROF_STAGE_COUNT; ++i)
+    {
+        out[header + i * 3] = (double)p.sumNs[i].exchange(0);
+        out[header + i * 3 + 1] = (double)p.maxNs[i].exchange(0);
+        out[header + i * 3 + 2] = enabled[i] ? 1.0 : 0.0;
+    }
+
+    auto result = env->NewDoubleArray((jsize)out.size());
+    if (result != nullptr)
+        env->SetDoubleArrayRegion(result, 0, (jsize)out.size(), out.data());
+    return result;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL

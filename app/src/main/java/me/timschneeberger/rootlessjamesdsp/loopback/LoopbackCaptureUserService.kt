@@ -56,7 +56,8 @@ class LoopbackCaptureUserService(private val context: Context) : ILoopbackCaptur
         // UserService (root: checkComponentPermission даёт root всё; shell:
         // platform.xml выдаёт MODIFY_AUDIO_ROUTING) — ровно как у sk2andy
         val thread = Thread {
-            Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+            // URGENT_AUDIO: a late read here delays the whole 20 ms block chain downstream
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
             try {
                 context.installShellAttribution()
 
@@ -123,6 +124,8 @@ class LoopbackCaptureUserService(private val context: Context) : ILoopbackCaptur
 
     private fun pump(record: AudioRecord, callback: ILoopbackCaptureCallback) {
         val pcm = ShortArray(PCM_BLOCK_FRAMES * CHANNELS)
+        // Binder copies the payload during the call, so one array can be reused (no GC churn)
+        val bytes = ByteArray(pcm.size * 2)
         try {
             while (running.get() && !Thread.currentThread().isInterrupted) {
                 var offset = 0
@@ -132,7 +135,6 @@ class LoopbackCaptureUserService(private val context: Context) : ILoopbackCaptur
                     offset += read
                 }
                 if (!running.get()) break
-                val bytes = ByteArray(pcm.size * 2)
                 for (i in pcm.indices) {
                     bytes[2 * i] = (pcm[i].toInt() and 0xFF).toByte()
                     bytes[2 * i + 1] = (pcm[i].toInt() shr 8 and 0xFF).toByte()

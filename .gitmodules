@@ -1,4 +1,4 @@
 [submodule "app/src/main/cpp/libjamesdsp"]
 	path = app/src/main/cpp/libjamesdsp
-	url = https://github.com/evoeram/JamesDSPManager.git
+	url = https://github.com/Johnnycyan/JamesDSPManager.git
 	branch = extensions

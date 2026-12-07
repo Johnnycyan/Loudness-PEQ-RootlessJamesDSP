@@ -19,6 +19,7 @@ import android.media.AudioPlaybackConfiguration
 import android.media.AudioPlaybackConfigurationHidden
 import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
+import android.media.AudioTimestamp
 import android.media.AudioTrack
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
@@ -45,6 +46,8 @@ import me.timschneeberger.rootlessjamesdsp.audio.ProcessingMode
 import me.timschneeberger.rootlessjamesdsp.loopback.LoopbackCaptureClient
 import me.timschneeberger.rootlessjamesdsp.loopback.LoopbackPcmSource
 import me.timschneeberger.rootlessjamesdsp.loopback.LoopbackCaptureUserService
+import me.timschneeberger.rootlessjamesdsp.interop.AudioProfile
+import me.timschneeberger.rootlessjamesdsp.latency.DriftCompensator
 import me.timschneeberger.rootlessjamesdsp.latency.LatencyTracer
 import me.timschneeberger.rootlessjamesdsp.latency.LatencyTuning
 import me.timschneeberger.rootlessjamesdsp.latency.PcmWriteUnits
@@ -209,6 +212,20 @@ class RootlessAudioProcessorService : BaseAudioProcessorService() {
 
     // Processing
     private var recreateRecorderRequested = false
+
+    /** Formats of the running pipeline; read by the audio path dialog. */
+    private data class PipelineInfo(
+        val inputRate: Int,
+        val inputEncoding: Int,
+        val blockFrames: Int,
+        val output: AudioFormat,
+        val drift: DriftCompensator?,
+    )
+    @Volatile private var pipelineInfo: PipelineInfo? = null
+    /** Output queue ahead of the block being written (privileged capture), or -1. */
+    @Volatile private var lastOutputQueuedFrames = -1L
+    /** Input PCM waiting for the processing loop (privileged capture), or -1. */
+    @Volatile private var lastInputQueuedFrames = -1L
     private var recorderThread: Thread? = null
 
     // BUG-02: per-run cancellation token. Каждый запуск capture-потока получает
@@ -872,6 +889,18 @@ class RootlessAudioProcessorService : BaseAudioProcessorService() {
         val maxQueueFrames = if (loopbackCapture && tuning.maxQueueFrames <= 0)
             readFrames * 7 else tuning.maxQueueFrames
         val queueControl = QueueController(maxQueueFrames)
+        // Privileged capture: hold a primed, drift-compensated output queue instead of the
+        // drop-only cap above (the cap never prevented the queue running dry, which underran
+        // the Bluetooth/Spatializer mixer constantly). Low-latency starts at 2 blocks (40 ms):
+        // 1 block held on a Pixel 8 Pro + A2DP but dipped to ~0 frames of headroom against the
+        // 1024-frame mixer pull. Standard starts at 6 (120 ms); each underrun adds a block, up to 12.
+        val drift = if (loopbackCapture) DriftCompensator(
+            sampleRate = sampleRate,
+            blockFrames = readFrames,
+            initialTargetFrames = readFrames * if (processingMode.isLowLatency()) 2 else 6,
+            maxTargetFrames = readFrames * 12,
+        ) else null
+        val outputSamplesCapacity = drift?.maxOutputSamples ?: readSamples
         // Voice Isolation may grow the playback buffer in normal capture modes. Privileged
         // capture uses the fixed queue above: on this OEM, setBufferSizeInFrames() itself
         // causes a recurring underrun even when the requested size does not change.
@@ -910,12 +939,17 @@ class RootlessAudioProcessorService : BaseAudioProcessorService() {
             }
             track = buildAudioTrack(
                 outputFormat,
-                bufferSize * bytesPerSample(outputFormat.encoding),
+                drift?.let { it.trackCapacityFrames * outputFormat.channelCount }
+                    ?.times(bytesPerSample(outputFormat.encoding))
+                    ?: (bufferSize * bytesPerSample(outputFormat.encoding)),
                 tuning,
                 privilegedCapture = loopbackCapture,
             )
             activeAudioTrack = track
             activeAudioRecord = recorder
+            pipelineInfo = PipelineInfo(sampleRate, encodingFormat, readFrames, outputFormat, drift)
+            lastOutputQueuedFrames = -1
+            lastInputQueuedFrames = -1
             // Apply current smooth volume if enabled
             if (smoothVolumeEnabled) {
                 applySmoothVolume()
@@ -982,12 +1016,24 @@ class RootlessAudioProcessorService : BaseAudioProcessorService() {
 
                 // Буферы аллоцируются под readSamples, а не bufferSize
                 val floatBuffer = FloatArray(readSamples)
-                val floatOutBuffer = FloatArray(readSamples)
+                val floatOutBuffer = FloatArray(outputSamplesCapacity)
                 val shortBuffer = ShortArray(readSamples)
                 val shortOutBuffer = ShortArray(readSamples)
                 val packedOutputBuffer = ByteBuffer
-                    .allocateDirect(readSamples * Int.SIZE_BYTES)
+                    .allocateDirect(outputSamplesCapacity * Int.SIZE_BYTES)
                     .order(ByteOrder.nativeOrder())
+                // Privileged capture: resampled output and a zero block for priming
+                val driftOutBuffer = if (drift != null) ShortArray(outputSamplesCapacity) else shortOutBuffer
+                val silenceBuffer = if (drift != null) ShortArray(readSamples) else shortOutBuffer
+                var driftFramesWritten = 0L
+                fun writeDriftOutput(buffer: ShortArray, sampleCount: Int): Int {
+                    val written = writeShortOutput(
+                        track, outputFormat.encoding, buffer, sampleCount,
+                        floatOutBuffer, packedOutputBuffer,
+                    )
+                    if (written > 0) driftFramesWritten += written / 2
+                    return written
+                }
 
                 // [SPL] Диагностика удара при переключении трека: capture снимает сигнал
                 // до mute-эффекта, поэтому onset = момент физического старта трека.
@@ -1163,6 +1209,8 @@ class RootlessAudioProcessorService : BaseAudioProcessorService() {
                                 track.play()
                                 tracer.onTrackStarted()
                                 queueControl.onTrackStarted()
+                                drift?.reset()
+                                driftFramesWritten = 0
                             }
                             // Обработка выполняется всегда, кроме закрытого
                             // silence-gate: после 20с цифровой тишины DSP-state
@@ -1171,7 +1219,34 @@ class RootlessAudioProcessorService : BaseAudioProcessorService() {
                             // видит один и тот же массив и обрабатывает без промежуточной копии
                             engine.processInt16(shortBuffer, shortBuffer)
                             tracer.onProcessed()
-                            if (queueControl.shouldDrop()) {
+                            if (drift != null) {
+                                val presented = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                                val trackQueued = (driftFramesWritten - presented).coerceAtLeast(0)
+                                val inputQueued = (pcmSource?.queuedSamples ?: 0) / 2L
+                                lastOutputQueuedFrames = trackQueued
+                                lastInputQueuedFrames = inputQueued
+                                val queued = trackQueued + inputQueued
+                                val pad = drift.beforeBlock(queued, track.underrunCount)
+                                if (pad > 0) {
+                                    var remaining = pad
+                                    while (remaining > 0) {
+                                        val chunk = minOf(remaining, silenceBuffer.size / 2)
+                                        if (writeDriftOutput(silenceBuffer, chunk * 2) <= 0) break
+                                        remaining -= chunk
+                                    }
+                                    Timber.i("[Drift] primed $pad frames; target=${drift.targetFrames} " +
+                                        "underruns=${drift.underrunsSeen}")
+                                }
+                                drift.takeStats()?.let { Timber.d("[Drift] $it") }
+                                val outSamples = drift.process(shortBuffer, samples, driftOutBuffer)
+                                if (outSamples > 0) {
+                                    val written = writeDriftOutput(driftOutBuffer, outSamples)
+                                    tracer.onWritten(track, driftOutBuffer, written)
+                                } else {
+                                    tracer.onDropped(samples / 2)
+                                }
+                                voiceIsolationBuffer.onBlock(track, engine.isVoiceIsolationActive(), engine.voiceIsolationHopMs(), allowResize = false)
+                            } else if (queueControl.shouldDrop()) {
                                 tracer.onDropped(samples / 2)
                             } else {
                                 queueControl.shape(track, shortBuffer, samples)
@@ -1288,7 +1363,10 @@ class RootlessAudioProcessorService : BaseAudioProcessorService() {
                 runCatching { recorder?.release() }
                 runCatching { track.release() }
                 if (activeAudioRecord === recorder) activeAudioRecord = null
-                if (activeAudioTrack === track) activeAudioTrack = null
+                if (activeAudioTrack === track) {
+                    activeAudioTrack = null
+                    pipelineInfo = null
+                }
                 ownLoopbackClient?.stop()
             }
         }
@@ -1679,8 +1757,10 @@ class RootlessAudioProcessorService : BaseAudioProcessorService() {
             if (remainder == 0) size else size + frameSizeInBytes - remainder
         }
         val targetBufferFrames = when {
+            // DriftCompensator holds the queue level itself; the full capacity only keeps its
+            // overflow margin from blocking writes and backing up the PCM input queue.
+            privilegedCapture -> bufferSize / frameSizeInBytes
             tuning.trackBufferFrames > 0 -> tuning.trackBufferFrames
-            privilegedCapture -> minimumBufferSize / frameSizeInBytes
             else -> 0
         }
 
@@ -1863,6 +1943,140 @@ class RootlessAudioProcessorService : BaseAudioProcessorService() {
         return srate
     }
 
+    /** Turns on per-effect CPU timing while the audio path dialog is open. */
+    fun setPathProfiling(enable: Boolean) {
+        if (::engine.isInitialized) engine.setProfiling(enable)
+    }
+
+    /** Live snapshot of the pipeline for the audio path dialog; null while not processing. */
+    fun audioPathSnapshot(): AudioPathSnapshot? {
+        val info = pipelineInfo ?: return null
+        val track = activeAudioTrack ?: return null
+        return runCatching {
+            val profile = if (::engine.isInitialized) engine.takeProfile() else null
+            val outRate = info.output.sampleRate
+            fun framesToMs(frames: Long, rate: Int) = frames * 1000.0 / rate
+
+            // Mixer + HAL + device (incl. Bluetooth codec) delay: how far presentation
+            // trails the frames the server has already taken from our track
+            val mixerDeviceMs = AudioTimestamp().takeIf { track.getTimestamp(it) }?.let { ts ->
+                val head = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                val presentedNow = ts.framePosition +
+                    (System.nanoTime() - ts.nanoTime) * outRate / 1_000_000_000L
+                framesToMs(head - presentedNow, outRate).takeIf { it >= 0.0 }
+            }
+
+            val effectsMs = (profile?.graphicEqDelayMs ?: 0.0) +
+                (profile?.voiceIsolation?.latencyMs?.toDouble() ?: 0.0)
+
+            AudioPathSnapshot(
+                processingMode = processingMode.name,
+                privilegedCapture = loopbackCapture,
+                sources = activePlaybackSources(),
+                input = AudioPathSnapshot.Format(info.inputRate, encodingName(info.inputEncoding), 2),
+                dsp = AudioPathSnapshot.Format(engine.sampleRate.toInt(), "32-bit float", 2),
+                output = AudioPathSnapshot.Format(
+                    outRate, encodingName(info.output.encoding), info.output.channelCount,
+                ),
+                outputDevice = track.routedDevice?.let { "${it.productName} (${deviceTypeName(it.type)})" },
+                outputPerformanceMode = when (track.performanceMode) {
+                    AudioTrack.PERFORMANCE_MODE_LOW_LATENCY -> "Low latency (fast track)"
+                    AudioTrack.PERFORMANCE_MODE_POWER_SAVING -> "Power saving"
+                    else -> "Normal"
+                },
+                blockFrames = info.blockFrames,
+                trackBufferFrames = track.bufferSizeInFrames,
+                trackUnderruns = track.underrunCount,
+                latency = AudioPathSnapshot.Latency(
+                    captureBlockMs = framesToMs(info.blockFrames.toLong(), info.inputRate),
+                    inputQueueMs = lastInputQueuedFrames.takeIf { it >= 0 }
+                        ?.let { framesToMs(it, info.inputRate) },
+                    processingMs = profile?.timing(AudioProfile.Stage.NATIVE_TOTAL)
+                        ?.avgUs?.takeIf { profile.blocks > 0 }?.div(1000.0),
+                    outputQueueMs = lastOutputQueuedFrames.takeIf { it >= 0 }
+                        ?.let { framesToMs(it, outRate) },
+                    outputQueueTargetMs = info.drift?.let { framesToMs(it.targetFrames.toLong(), outRate) },
+                    mixerDeviceMs = mixerDeviceMs,
+                    effectsMs = effectsMs,
+                ),
+                profile = profile,
+            )
+        }.onFailure { Timber.w(it, "Audio path snapshot failed") }.getOrNull()
+    }
+
+    /**
+     * Apps with a started player. The public API anonymizes other apps' uids for
+     * us, so read them from `dumpsys audio` (DUMP permission) and fall back to
+     * the API only when the dump is unavailable.
+     */
+    private fun activePlaybackSources(): List<AudioPathSnapshot.Source> {
+        val dump = runCatching {
+            me.timschneeberger.rootlessjamesdsp.session.dump.utils.DumpUtils.dumpAll(this, "audio")
+        }.getOrNull()
+        if (dump.isNullOrEmpty()) return activePlaybackSourcesFromApi()
+        val players = PLAYER_DUMP_REGEX.findAll(dump).mapNotNull { m ->
+            val uid = m.groupValues[1].toInt()
+            if (m.groupValues[2] != "started" || uid == Process.myUid()) return@mapNotNull null
+            val pkg = packageManager.getPackagesForUid(uid)?.firstOrNull() ?: "uid $uid"
+            val label = runCatching {
+                packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
+            }.getOrDefault(pkg)
+            val usage = m.groupValues[3].removePrefix("USAGE_").lowercase()
+                .split('_').joinToString(" ") { it.replaceFirstChar(Char::uppercase) }
+            AudioPathSnapshot.Source(label, pkg, m.groupValues[4].toIntOrNull() ?: 0, usage)
+        }.toList()
+        return players.distinctBy { it.packageName to it.usage }
+    }
+
+    private fun activePlaybackSourcesFromApi(): List<AudioPathSnapshot.Source> =
+        audioManager.activePlaybackConfigurations.mapNotNull { config ->
+            runCatching {
+                val hidden = Refine.unsafeCast<AudioPlaybackConfigurationHidden>(config)
+                val uid = hidden.clientUid
+                if (!hidden.isActive() || uid == Process.myUid()) return@runCatching null
+                val pkg = packageManager.getPackagesForUid(uid)?.firstOrNull() ?: "uid $uid"
+                val label = runCatching {
+                    packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
+                }.getOrDefault(pkg)
+                val rate = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+                    hidden.getSampleRate() else 0
+                val usage = when (config.audioAttributes.usage) {
+                    AudioAttributes.USAGE_MEDIA -> "Media"
+                    AudioAttributes.USAGE_GAME -> "Game"
+                    AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE -> "Navigation"
+                    AudioAttributes.USAGE_ASSISTANT -> "Assistant"
+                    AudioAttributes.USAGE_NOTIFICATION -> "Notification"
+                    AudioAttributes.USAGE_VOICE_COMMUNICATION -> "Call"
+                    AudioAttributes.USAGE_UNKNOWN -> "Unknown"
+                    else -> "Usage ${config.audioAttributes.usage}"
+                }
+                AudioPathSnapshot.Source(label, pkg, rate, usage)
+            }.getOrNull()
+        }.distinctBy { it.packageName to it.usage }
+
+    private fun encodingName(encoding: Int) = when (encoding) {
+        AudioFormat.ENCODING_PCM_16BIT -> "16-bit PCM"
+        AudioFormat.ENCODING_PCM_FLOAT -> "32-bit float"
+        AudioFormat.ENCODING_PCM_24BIT_PACKED -> "24-bit PCM"
+        AudioFormat.ENCODING_PCM_32BIT -> "32-bit PCM"
+        AudioFormat.ENCODING_PCM_8BIT -> "8-bit PCM"
+        else -> "encoding $encoding"
+    }
+
+    private fun deviceTypeName(type: Int) = when (type) {
+        AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "Speaker"
+        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "Bluetooth A2DP"
+        AudioDeviceInfo.TYPE_BLE_HEADSET -> "Bluetooth LE Audio"
+        AudioDeviceInfo.TYPE_BLE_SPEAKER -> "Bluetooth LE speaker"
+        AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> "Wired headphones"
+        AudioDeviceInfo.TYPE_WIRED_HEADSET -> "Wired headset"
+        AudioDeviceInfo.TYPE_USB_HEADSET -> "USB headset"
+        AudioDeviceInfo.TYPE_USB_DEVICE -> "USB device"
+        AudioDeviceInfo.TYPE_HDMI -> "HDMI"
+        AudioDeviceInfo.TYPE_REMOTE_SUBMIX -> "Remote submix"
+        else -> "type $type"
+    }
+
     private fun detectActiveContentSampleRate(
         configs: Collection<AudioPlaybackConfiguration>?,
     ): Int {
@@ -1922,6 +2136,11 @@ class RootlessAudioProcessorService : BaseAudioProcessorService() {
         private const val USB_ROUTE_SETTLE_DELAY_MS = 750L
         private const val USB_HARDWARE_RATE_SETTLE_DELAY_MS = 500L
         private const val CONTENT_RATE_SETTLE_DELAY_MS = 700L
+
+        /** One player line of `dumpsys audio`: uid, state, usage, sample rate. */
+        private val PLAYER_DUMP_REGEX = Regex(
+            """AudioPlaybackConfiguration .*?u/pid:(\d+)/\d+ state:(\w+) attr:AudioAttributes: usage=(\w+).*?sampleRate=(\d+)"""
+        )
 
         const val SESSION_LOSS_MAX_RETRIES = 1
 

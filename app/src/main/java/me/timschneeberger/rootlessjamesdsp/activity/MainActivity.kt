@@ -240,9 +240,17 @@ class MainActivity : BaseActivity() {
 
         if(isPlugin() || (isRoot() && !app.isEnhancedProcessing))
             binding.bar.menu.removeItem(R.id.action_blocklist)
+        if(!isRootless())
+            binding.bar.menu.removeItem(R.id.action_audio_path)
 
         binding.bar.setOnMenuItemClickListener { arg0 ->
             when (arg0.itemId) {
+                R.id.action_audio_path -> {
+                    me.timschneeberger.rootlessjamesdsp.view.AudioPathDialog(this) {
+                        processorService as? me.timschneeberger.rootlessjamesdsp.service.RootlessAudioProcessorService
+                    }.show()
+                    true
+                }
                 R.id.action_blocklist -> {
                     if(!app.isEnhancedProcessing && isRoot()) {
                         showAlert(

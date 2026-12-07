@@ -218,6 +218,25 @@ class JamesDspLocalEngine(context: Context, callbacks: JamesDspWrapper.JamesDspC
 
     override fun voiceIsolationHopMs(): Float = voiceIsolation?.hopBudgetMs() ?: 0f
 
+    /** Turns per-stage CPU timing on or off (only while the audio path dialog is open). */
+    fun setProfiling(enable: Boolean) {
+        withNativeHandle { JamesDspWrapper.setProfiling(it, enable) }
+    }
+
+    /** Drains the timing window collected since the last call. */
+    fun takeProfile(): AudioProfile? {
+        val raw = withNativeHandle { JamesDspWrapper.takeProfile(it) } ?: return null
+        val vi = voiceIsolation?.takeIf { it.enabled }?.let {
+            AudioProfile.VoiceIsolation(
+                model = it.activeModelKey,
+                inferenceMs = it.inferenceMs(),
+                budgetMs = it.hopBudgetMs(),
+                latencyMs = it.latencyMs,
+            )
+        }
+        return AudioProfile.parse(raw, vi)
+    }
+
     override fun setVoiceIsolation(
         enable: Boolean,
         sampleRate: Double,

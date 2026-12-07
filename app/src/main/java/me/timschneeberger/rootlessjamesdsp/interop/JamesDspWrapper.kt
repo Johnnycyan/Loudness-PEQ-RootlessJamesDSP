@@ -32,6 +32,10 @@ object JamesDspWrapper {
     // Engine config
     external fun setSamplingRate(self: JamesDspHandle, sampleRate: Float, forceRefresh: Boolean)
 
+    // Per-stage CPU profiling (audio path dialog); see AudioProfiler.h for the layout
+    external fun setProfiling(self: JamesDspHandle, enable: Boolean)
+    external fun takeProfile(self: JamesDspHandle): DoubleArray?
+
     // Effect config
     external fun setLimiter(self: JamesDspHandle, enable: Boolean, threshold: Float, release: Float): Boolean
     external fun setPostGain(self: JamesDspHandle, postGain: Float): Boolean
