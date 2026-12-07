@@ -14,6 +14,7 @@ import me.timschneeberger.rootlessjamesdsp.utils.DevicePresetManager
 import me.timschneeberger.rootlessjamesdsp.utils.PresetOverlayManager
 import me.timschneeberger.rootlessjamesdsp.utils.RoutingObserver
 import org.koin.android.ext.android.inject
+import me.timschneeberger.rootlessjamesdsp.utils.extensions.ContextExtensions.showYesNoAlert
 import timber.log.Timber
 
 /**
@@ -49,7 +50,10 @@ class DeviceCardsFragment : Fragment(), RoutingObserver.RoutingChangedCallback {
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
 
-        adapter = DeviceCardAdapter { deviceCard -> onDeviceCardClick(deviceCard) }
+        adapter = DeviceCardAdapter(
+            onItemClick = ::onDeviceCardClick,
+            onItemLongClick = ::onDeviceCardLongClick,
+        )
         binding.devicesRecycler.layoutManager = LinearLayoutManager(requireContext())
         binding.devicesRecycler.adapter = adapter
 
@@ -145,6 +149,19 @@ class DeviceCardsFragment : Fragment(), RoutingObserver.RoutingChangedCallback {
         presetOverlayManager.show(deviceCard.id, deviceCard.name, persist = true) {
             // Колбэк после выбора пресета — обновляем список
             refreshList()
+        }
+    }
+
+    /** Remove an inactive device from the list. It reappears when it becomes the output again. */
+    private fun onDeviceCardLongClick(deviceCard: DeviceCard) {
+        requireContext().showYesNoAlert(
+            getString(R.string.devices_remove_title),
+            getString(R.string.devices_remove_message, deviceCard.name)
+        ) { confirmed ->
+            if (confirmed && _binding != null) {
+                devicePresetManager.unregisterDevice(deviceCard.id)
+                refreshList()
+            }
         }
     }
 

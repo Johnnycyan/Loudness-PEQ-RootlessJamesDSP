@@ -25,6 +25,7 @@ import me.timschneeberger.rootlessjamesdsp.utils.RoutingObserver
  */
 class DeviceCardAdapter(
     private val onItemClick: (DeviceCard) -> Unit,
+    private val onItemLongClick: (DeviceCard) -> Unit,
 ) : ListAdapter<DeviceCardAdapter.Item, RecyclerView.ViewHolder>(DIFF_CALLBACK) {
 
     /** Элементы списка — карточка устройства или сворачиваемый заголовок. */
@@ -185,6 +186,12 @@ class DeviceCardAdapter(
 
             // Тап на карточку
             binding.root.setOnClickListener { onItemClick(device) }
+
+            // Long press on an inactive card removes it from the list
+            if (device.isActive)
+                binding.root.setOnLongClickListener(null)
+            else
+                binding.root.setOnLongClickListener { onItemLongClick(device); true }
         }
 
         /** Иконка для типа устройства */

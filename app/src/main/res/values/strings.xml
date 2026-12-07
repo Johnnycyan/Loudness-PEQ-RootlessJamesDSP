@@ -1211,4 +1211,35 @@ Please press \'Continue\' below to re-do the setup wizard.</string>
     <string name="privileged_loopback_summary">Capture the media mix through a Shizuku AudioPolicy loopback instead of MediaProjection. Removes the loud-start burst in Shorts/Reels feeds entirely. Requires a running Shizuku and Android 13+.</string>
     <string name="notification_loopback_active">Privileged loopback capture</string>
     <string name="privileged_loopback_start_failed">Privileged loopback failed to start. Check that Shizuku is running and authorized.</string>
+
+    <string name="devices_remove_title">Remove device?</string>
+    <string name="devices_remove_message">Remove %1$s from the device list? Its preset assignment is cleared. It reappears the next time audio plays on it.</string>
+
+    <!-- Bluetooth auto start/stop -->
+    <string name="bt_autopower_header">Bluetooth auto start/stop</string>
+    <string name="bt_autopower_enable">Start and stop processing automatically</string>
+    <string name="bt_autopower_enable_summary">Runs processing while one of the chosen Bluetooth devices is connected and stops it when they disconnect. Needs privileged capture (Shizuku) or Direct mode to start in the background.</string>
+    <string name="bt_autopower_devices">Trigger devices</string>
+    <string name="bt_autopower_devices_none_selected">No device chosen</string>
+    <string name="bt_autopower_no_device">No Bluetooth device connected</string>
+    <string name="bt_autopower_devices_hint">Lists paired devices and every Bluetooth output this app has seen.</string>
+    <string name="bt_autopower_permission_denied">Bluetooth permission is needed to react to connections</string>
+
+    <!-- Tasker / Locale plugin -->
+    <string name="tasker_plugin_label">JamesDSP setting</string>
+    <string name="tasker_select_action">Choose an action</string>
+    <string name="tasker_select_value">Choose a value</string>
+    <string name="tasker_select_effect">Choose an effect</string>
+    <string name="tasker_select_preset">Choose a preset</string>
+    <string name="tasker_no_presets">No presets saved</string>
+    <string name="tasker_action_power">Processing power</string>
+    <string name="tasker_action_preset">Load preset</string>
+    <string name="tasker_action_effect">Effect on/off</string>
+    <string name="tasker_action_privileged_capture">Privileged capture (Shizuku)</string>
+    <string name="tasker_action_processing_mode">Processing mode</string>
+    <string name="tasker_action_bt_autopower">Bluetooth auto start/stop</string>
+    <string name="tasker_action_device_profiles">Per-device profiles</string>
+    <string name="tasker_value_on">On</string>
+    <string name="tasker_value_off">Off</string>
+    <string name="tasker_value_toggle">Toggle</string>
 </resources>

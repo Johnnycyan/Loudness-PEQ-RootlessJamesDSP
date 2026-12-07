@@ -23,4 +23,27 @@
             android:summary="@string/profiles_manage_hint" />
 
     </PreferenceCategory>
+
+    <PreferenceCategory
+        android:key="bt_autopower_category"
+        app:title="@string/bt_autopower_header"
+        app:iconSpaceReserved="false">
+        <me.timschneeberger.rootlessjamesdsp.preference.MaterialSwitchPreference
+            android:key="@string/key_bt_autopower_enable"
+            android:defaultValue="@bool/default_bt_autopower_enable"
+            android:title="@string/bt_autopower_enable"
+            android:summary="@string/bt_autopower_enable_summary"
+            app:iconSpaceReserved="false" />
+
+        <MultiSelectListPreference
+            android:key="@string/key_bt_autopower_devices"
+            android:title="@string/bt_autopower_devices"
+            android:dependency="@string/key_bt_autopower_enable"
+            app:iconSpaceReserved="false" />
+
+        <Preference
+            android:icon="@drawable/ic_twotone_info_24dp"
+            android:selectable="false"
+            android:summary="@string/bt_autopower_devices_hint" />
+    </PreferenceCategory>
 </PreferenceScreen>
