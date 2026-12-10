@@ -195,7 +195,7 @@ class LoopbackCaptureClient(private val context: Context) {
             .version(VERSION)
 
     private companion object {
-        const val VERSION = 8
+        const val VERSION = 9
         const val ERROR_START_FAILED = 1
         const val ERROR_SERVICE_DISCONNECTED = 100
     }

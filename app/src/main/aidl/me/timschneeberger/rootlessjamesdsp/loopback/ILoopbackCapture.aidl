@@ -13,11 +13,17 @@ interface ILoopbackCapture {
      * (48 кГц стерео PCM16); фактические параметры приходят в onStarted().
      * Повторный вызов без stop() вернёт ошибку через onError().
      */
-    oneway void start(in ILoopbackCaptureCallback callback);
+    oneway void start(in ILoopbackCaptureCallback callback) = 0;
 
     /** Остановить захват и освободить policy/sink. */
-    oneway void stop();
+    oneway void stop() = 1;
 
     /** Жив ли захват (для переподключения binder'а после рестарта UserService). */
-    boolean isRunning();
+    boolean isRunning() = 2;
+
+    /**
+     * Called by the Shizuku server on unbindUserService(remove = true) and when the
+     * client dies. The id is fixed by Shizuku; without it the process never exits.
+     */
+    void destroy() = 16777114;
 }

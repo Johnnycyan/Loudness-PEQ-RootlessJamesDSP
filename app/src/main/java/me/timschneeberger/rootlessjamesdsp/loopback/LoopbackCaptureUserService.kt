@@ -122,6 +122,13 @@ class LoopbackCaptureUserService(private val context: Context) : ILoopbackCaptur
 
     override fun isRunning(): Boolean = running.get()
 
+    /** Shizuku's teardown hook: release the capture, then end this shell process. */
+    override fun destroy() {
+        Timber.i("[Loopback] destroy requested; exiting UserService process")
+        runCatching { stop() }
+        System.exit(0)
+    }
+
     private fun pump(record: AudioRecord, callback: ILoopbackCaptureCallback) {
         val pcm = ShortArray(PCM_BLOCK_FRAMES * CHANNELS)
         // Binder copies the payload during the call, so one array can be reused (no GC churn)
