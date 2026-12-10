@@ -28,10 +28,21 @@ class DriftCompensatorTest {
         assertEquals(0, c.beforeBlock(queuedFrames = block * 3L, underrunCount = 0))
     }
 
+    private val graceBlocks = (DriftCompensator.GRACE_SECONDS * 48000 / block).toInt()
+    private val holdBlocks = (DriftCompensator.HOLD_SECONDS * 48000 / block).toInt()
+
+    /** Runs [n] stable blocks with the queue at the current target. */
+    private fun DriftCompensator.runStable(n: Int, underruns: Int) =
+        repeat(n) { beforeBlock(targetFrames.toLong(), underruns) }
+
+    private fun pastGrace(): DriftCompensator = compensator().apply {
+        beforeBlock(0, 0)
+        runStable(graceBlocks, 0)
+    }
+
     @Test
     fun `underrun raises the target one block and re-primes`() {
-        val c = compensator()
-        c.beforeBlock(0, 0)
+        val c = pastGrace()
         val pad = c.beforeBlock(queuedFrames = 100, underrunCount = 1)
         assertEquals(block * 4, c.targetFrames)
         assertEquals(block * 4 - 100, pad)
@@ -39,11 +50,67 @@ class DriftCompensatorTest {
     }
 
     @Test
-    fun `target never exceeds the maximum`() {
+    fun `startup underruns re-prime without raising the target`() {
         val c = compensator()
         c.beforeBlock(0, 0)
+        val pad = c.beforeBlock(queuedFrames = 100, underrunCount = 3)
+        assertEquals(block * 3, c.targetFrames)
+        assertEquals(block * 3 - 100, pad)
+        assertEquals(3, c.underrunsSeen)
+    }
+
+    @Test
+    fun `startup backlog is dropped but the same excess later is only resampled`() {
+        val out = ShortArray(compensator().maxOutputSamples)
+        val backlog = block * 3L + block * 3 // three blocks over target
+
+        val early = compensator()
+        early.beforeBlock(0, 0)
+        early.beforeBlock(backlog, 0)
+        early.process(sineBlock(0), block * 2, out)
+        early.beforeBlock(backlog, 0)
+        assertEquals(0, early.process(sineBlock(block), block * 2, out))
+
+        val late = pastGrace()
+        late.beforeBlock(backlog, 0)
+        late.process(sineBlock(0), block * 2, out)
+        late.beforeBlock(backlog, 0)
+        assertTrue(late.process(sineBlock(block), block * 2, out) > 0)
+    }
+
+    @Test
+    fun `target never exceeds the maximum`() {
+        val c = pastGrace()
         for (u in 1..50) c.beforeBlock(0, u)
         assertEquals(block * 12, c.targetFrames)
+    }
+
+    @Test
+    fun `stable queue shrinks the target back to the initial one`() {
+        val c = pastGrace()
+        c.beforeBlock(0, 1)
+        c.beforeBlock(0, 2)
+        assertEquals(block * 5, c.targetFrames)
+        c.runStable(holdBlocks, 2)
+        assertEquals(block * 4, c.targetFrames)
+        c.runStable(holdBlocks, 2)
+        assertEquals(block * 3, c.targetFrames)
+        c.runStable(holdBlocks * 3, 2)
+        assertEquals(block * 3, c.targetFrames)
+    }
+
+    @Test
+    fun `underrun right after a shrink doubles the hold time`() {
+        val c = pastGrace()
+        c.beforeBlock(0, 1)
+        c.runStable(holdBlocks, 1)
+        assertEquals(block * 3, c.targetFrames) // shrank
+        c.beforeBlock(0, 2)                      // and failed
+        assertEquals(block * 4, c.targetFrames)
+        c.runStable(holdBlocks, 2)
+        assertEquals(block * 4, c.targetFrames) // one hold is no longer enough
+        c.runStable(holdBlocks, 2)
+        assertEquals(block * 3, c.targetFrames)
     }
 
     @Test

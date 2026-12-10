@@ -14,8 +14,13 @@ import kotlin.math.roundToInt
  * - Clock drift is absorbed by resampling each block by at most [MAX_RATIO_DEVIATION] (≈5 cents),
  *   steered by the smoothed queue fill. No audio is dropped in steady state.
  * - Every underrun raises the target by one block (up to [maxTargetFrames]) and re-primes, so the
- *   latency settles just above what the device actually needs.
- * - Only a large overflow (a long stall upstream) falls back to a faded block drop.
+ *   latency settles just above what the device actually needs. Underruns in the first
+ *   [GRACE_SECONDS] after a (re)start only re-prime: the output path is still settling then.
+ * - After a stable stretch without underruns the target shrinks by one block, back toward the
+ *   initial target. A shrink that is followed by an underrun doubles the stable stretch required
+ *   next time, so a device that needs the larger buffer stops oscillating.
+ * - Only a large overflow (a long stall upstream) falls back to a faded block drop. During the
+ *   startup grace period a smaller excess is dropped too, so a startup backlog clears in ~1 s.
  *
  * Pure logic: the caller supplies queue depth and the track's underrun counter.
  */
@@ -25,7 +30,10 @@ class DriftCompensator(
     initialTargetFrames: Int,
     val maxTargetFrames: Int,
 ) {
-    var targetFrames: Int = initialTargetFrames.coerceIn(blockFrames, maxTargetFrames)
+    /** Lowest target the queue shrinks back to after it has grown. */
+    private val floorTargetFrames = initialTargetFrames.coerceIn(blockFrames, maxTargetFrames)
+
+    var targetFrames: Int = floorTargetFrames
         private set
 
     /** Current resampling ratio (input frames consumed per output frame). */
@@ -40,6 +48,15 @@ class DriftCompensator(
 
     /** Frames the track must hold to absorb the overflow margin without blocking writes. */
     val trackCapacityFrames get() = maxTargetFrames + OVERFLOW_BLOCKS * blockFrames + 2 * blockFrames
+
+    private val graceBlocks = blocksFor(GRACE_SECONDS)
+    private val maxHoldBlocks = blocksFor(MAX_HOLD_SECONDS)
+    private var holdBlocks = blocksFor(HOLD_SECONDS)
+    private var blocksSinceReset = 0
+    /** Blocks since the last underrun or shrink. */
+    private var stableBlocks = 0
+    /** A shrink happened and has not yet survived a full hold period. */
+    private var shrinkOnProbation = false
 
     private var baselineUnderruns = -1
     private var needPrime = true
@@ -56,6 +73,8 @@ class DriftCompensator(
     /** Call when the output track (re)starts: re-primes and forgets resampler history. */
     fun reset() {
         baselineUnderruns = -1
+        blocksSinceReset = 0
+        stableBlocks = 0
         needPrime = true
         fadeInNext = false
         fadeOutThis = false
@@ -71,13 +90,28 @@ class DriftCompensator(
      * first; non-zero only when priming.
      */
     fun beforeBlock(queuedFrames: Long, underrunCount: Int): Int {
+        blocksSinceReset++
+        stableBlocks++
         if (baselineUnderruns < 0) {
             baselineUnderruns = underrunCount
         } else if (underrunCount > baselineUnderruns) {
             underrunsSeen += underrunCount - baselineUnderruns
             baselineUnderruns = underrunCount
-            targetFrames = min(maxTargetFrames, targetFrames + blockFrames)
+            if (blocksSinceReset > graceBlocks) {
+                targetFrames = min(maxTargetFrames, targetFrames + blockFrames)
+                if (shrinkOnProbation) holdBlocks = min(maxHoldBlocks, holdBlocks * 2)
+                shrinkOnProbation = false
+            }
+            stableBlocks = 0
             needPrime = true
+        } else if (stableBlocks >= holdBlocks) {
+            stableBlocks = 0
+            // A shrink that lasted a full hold period is trusted; shrink again if still above floor
+            shrinkOnProbation = targetFrames > floorTargetFrames
+            if (shrinkOnProbation) {
+                // The resampler drains the extra block gradually; no audio is dropped
+                targetFrames = maxOf(floorTargetFrames, targetFrames - blockFrames)
+            }
         }
 
         if (needPrime) {
@@ -98,7 +132,9 @@ class DriftCompensator(
         val error = (fillEma - targetFrames) / (sampleRate * CORRECTION_SECONDS)
         ratio = 1.0 + error.coerceIn(-MAX_RATIO_DEVIATION, MAX_RATIO_DEVIATION)
 
-        if (!dropNext && queuedFrames > targetFrames + OVERFLOW_BLOCKS * blockFrames) {
+        // A (re)start often arrives with a backlog; resampling alone would take ~40 s to drain it
+        val overflowBlocks = if (blocksSinceReset <= graceBlocks) GRACE_OVERFLOW_BLOCKS else OVERFLOW_BLOCKS
+        if (!dropNext && queuedFrames > targetFrames + overflowBlocks * blockFrames) {
             fadeOutThis = true
         }
         return 0
@@ -203,6 +239,8 @@ class DriftCompensator(
         return ((c3 * t + c2) * t + c1) * t + x0
     }
 
+    private fun blocksFor(seconds: Double) = (seconds * sampleRate / blockFrames).toInt().coerceAtLeast(1)
+
     private fun clamp(v: Float): Short =
         v.roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
 
@@ -213,6 +251,10 @@ class DriftCompensator(
         private const val CORRECTION_SECONDS = 2.0  // fill error corrected over ~2 s
         const val MAX_RATIO_DEVIATION = 0.003
         private const val OVERFLOW_BLOCKS = 6
+        private const val GRACE_OVERFLOW_BLOCKS = 2 // backlog dropped quickly while settling
         private const val STATS_BLOCKS = 500        // 10 s
+        const val GRACE_SECONDS = 5.0               // startup underruns only re-prime
+        const val HOLD_SECONDS = 30.0               // stable time before shrinking one block
+        const val MAX_HOLD_SECONDS = 300.0          // hold cap after repeated failed shrinks
     }
 }
