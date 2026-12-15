@@ -7,6 +7,7 @@ import android.provider.Settings
 import me.timschneeberger.rootlessjamesdsp.R
 import me.timschneeberger.rootlessjamesdsp.activity.EngineLauncherActivity
 import me.timschneeberger.rootlessjamesdsp.service.RootAudioProcessorService
+import me.timschneeberger.rootlessjamesdsp.utils.BluetoothAutoPower
 import me.timschneeberger.rootlessjamesdsp.utils.extensions.PermissionExtensions.hasProjectMediaAppOp
 import me.timschneeberger.rootlessjamesdsp.utils.isRoot
 import me.timschneeberger.rootlessjamesdsp.utils.isRootless
@@ -25,7 +26,10 @@ class BootCompletedReceiver : BroadcastReceiver(), KoinComponent {
             return
 
         if(isRootless()) {
-            if (!preferences.get<Boolean>(R.string.key_autostart_prompt_at_boot)) {
+            // Bluetooth auto start/stop owns the decision: only start at boot if a
+            // trigger device (or "no device") matches now; later connections start it
+            val autoPowerWanted = BluetoothAutoPower.onBoot(context)
+            if (!preferences.get<Boolean>(R.string.key_autostart_prompt_at_boot) || autoPowerWanted == false) {
                 // Уведомление состояния висит всегда, даже когда автостарт отключён
                 ServiceNotificationHelper.pushDisabledNotification(context)
                 return

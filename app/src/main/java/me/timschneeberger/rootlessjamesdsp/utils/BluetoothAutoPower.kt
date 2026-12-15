@@ -84,7 +84,7 @@ object BluetoothAutoPower : KoinComponent {
         }
 
         val selected = selectedDevices()
-        val wanted = connected.any { it in selected } || (connected.isEmpty() && NO_DEVICE in selected)
+        val wanted = isWanted(connected, selected)
         val lastWanted = prefsVar.get<Boolean>(R.string.key_bt_autopower_last_state)
         prefsVar.set(R.string.key_bt_autopower_last_state, wanted)
 
@@ -101,6 +101,27 @@ object BluetoothAutoPower : KoinComponent {
         when {
             wanted && !running -> start(context)
             !wanted && running -> RootlessAudioProcessorService.stop(context)
+        }
+    }
+
+    private fun isWanted(connected: Set<String>, selected: Set<String>) =
+        connected.any { it in selected } || (connected.isEmpty() && NO_DEVICE in selected)
+
+    /**
+     * Call at boot. Nothing runs yet, so the state remembered from before the reboot is reset:
+     * a trigger device that connects later is then seen as a change and starts processing.
+     *
+     * @return whether processing is wanted for the devices connected right now,
+     *         or null if auto start/stop is off and the boot settings decide alone
+     */
+    fun onBoot(context: Context): Boolean? {
+        prefsVar.set(R.string.key_bt_autopower_last_state, false)
+        if (!isSupported || !prefsApp.get<Boolean>(R.string.key_bt_autopower_enable))
+            return null
+        val audioManager = context.getSystemService<AudioManager>() ?: return null
+        val connected = RoutingObserver.connectedBluetoothIds(audioManager)
+        return isWanted(connected, selectedDevices()).also {
+            Timber.d("onBoot: connected=$connected wanted=$it")
         }
     }
 

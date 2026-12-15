@@ -108,8 +108,9 @@ class SettingsDeviceProfilesFragment : SettingsBaseFragment() {
         val sorted = choices.entries.sortedBy { it.value.lowercase() }
         pref.entries = (listOf(getString(R.string.bt_autopower_no_device)) + sorted.map { it.value }).toTypedArray()
         pref.entryValues = (listOf(BluetoothAutoPower.NO_DEVICE) + sorted.map { it.key }).toTypedArray()
-        // Re-render summary with the new entry names
-        pref.values = pref.values
+        // Re-render summary with the new entry names. Pass a copy: getValues() returns the
+        // preference's own set, which setValues() clears first (and would persist as empty)
+        pref.values = pref.values.toSet()
     }
 
     companion object {
