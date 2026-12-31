@@ -5,18 +5,26 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.SharedPreferences
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.ViewGroup
 import me.timschneeberger.rootlessjamesdsp.utils.extensions.PermissionExtensions.hasRecordPermission
 import androidx.annotation.XmlRes
 import androidx.appcompat.app.AlertDialog
+import androidx.lifecycle.lifecycleScope
 import androidx.preference.Preference
 import androidx.preference.Preference.SummaryProvider
 import androidx.preference.ListPreference
 import androidx.preference.PreferenceFragmentCompat
 import androidx.preference.PreferenceScreen
 import androidx.recyclerview.widget.RecyclerView
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import me.timschneeberger.rootlessjamesdsp.MainApplication
 import me.timschneeberger.rootlessjamesdsp.R
 import me.timschneeberger.rootlessjamesdsp.activity.DynamicEqActivity
@@ -28,6 +36,8 @@ import me.timschneeberger.rootlessjamesdsp.activity.SquigActivity
 import me.timschneeberger.rootlessjamesdsp.activity.LiveprogParamsActivity
 import me.timschneeberger.rootlessjamesdsp.adapter.RoundedRipplePreferenceGroupAdapter
 import me.timschneeberger.rootlessjamesdsp.liveprog.EelParser
+import me.timschneeberger.rootlessjamesdsp.measurement.MeasurementAudioRecord
+import me.timschneeberger.rootlessjamesdsp.measurement.NoiseCompensation
 import me.timschneeberger.rootlessjamesdsp.preference.CompanderPreference
 import me.timschneeberger.rootlessjamesdsp.preference.EqualizerPreference
 import me.timschneeberger.rootlessjamesdsp.preference.FileLibraryPreference
@@ -38,6 +48,7 @@ import me.timschneeberger.rootlessjamesdsp.utils.ConvolverSampleRateFiles
 import me.timschneeberger.rootlessjamesdsp.utils.Constants
 import me.timschneeberger.rootlessjamesdsp.utils.extensions.ContextExtensions.registerLocalReceiver
 import me.timschneeberger.rootlessjamesdsp.utils.extensions.ContextExtensions.sendLocalBroadcast
+import me.timschneeberger.rootlessjamesdsp.utils.extensions.ContextExtensions.toast
 import me.timschneeberger.rootlessjamesdsp.utils.extensions.ContextExtensions.unregisterLocalReceiver
 import me.timschneeberger.rootlessjamesdsp.utils.preferences.Preferences
 import me.timschneeberger.rootlessjamesdsp.voiceisolation.VoiceIsolationPreset
@@ -58,6 +69,8 @@ class PreferenceGroupFragment : PreferenceFragmentCompat(), KoinComponent {
     private var reportedProcessingSampleRate: Int? = null
     private var convolverStatusUpdater: (() -> Unit)? = null
     private var applyingVoiceIsolationPreset = false
+    private var noiseRecorder: MeasurementAudioRecord? = null
+    private var pendingNoiseRecordingKey: Int? = null
 
     private val listener =
         SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
@@ -80,6 +93,9 @@ class PreferenceGroupFragment : PreferenceFragmentCompat(), KoinComponent {
                     )?.apply()
                 context?.sendLocalBroadcast(Intent(Constants.ACTION_SQUIG_PEQ_CHANGED))
             }
+
+            if (preferenceManager.sharedPreferencesName == Constants.PREF_NOISECOMP)
+                updateNoiseCompensationSummaries()
 
             // Voice Isolation: moving a slider away from a preset's endpoints switches the
             // preset selector to Custom (a preset application sets the flag and is skipped).
@@ -152,6 +168,7 @@ class PreferenceGroupFragment : PreferenceFragmentCompat(), KoinComponent {
             R.xml.dsp_agc_preferences -> setupExtrasLabels()
             R.xml.dsp_cure_preferences -> setupExtrasLabels()
             R.xml.dsp_tape_preferences -> setupTapeLabels()
+            R.xml.dsp_noisecomp_preferences -> setupNoiseCompensation()
             R.xml.dsp_voice_isolation_preferences -> setupVoiceIsolation()
             R.xml.dsp_compander_preferences -> {
                 findPreference<MaterialSeekbarPreference>(getString(R.string.key_compander_granularity))?.valueLabelOverride =
@@ -695,6 +712,109 @@ class PreferenceGroupFragment : PreferenceFragmentCompat(), KoinComponent {
             fun(it: Float): String { return "%.0f %%".format(it) }
     }
 
+    private fun setupNoiseCompensation() {
+        listOf(R.string.key_noisecomp_quiet, R.string.key_noisecomp_noisy).forEach { keyRes ->
+            findPreference<Preference>(getString(keyRes))?.setOnPreferenceClickListener {
+                if (requireContext().hasRecordPermission()) {
+                    showNoiseRecordingDialog(keyRes)
+                } else {
+                    pendingNoiseRecordingKey = keyRes
+                    requestNoiseRecordingPermission.launch(android.Manifest.permission.RECORD_AUDIO)
+                }
+                true
+            }
+        }
+        findPreference<MaterialSeekbarPreference>(getString(R.string.key_noisecomp_max_boost))?.valueLabelOverride =
+            fun(it: Float): String { return "%.0f dB".format(it) }
+        updateNoiseCompensationSummaries()
+    }
+
+    private val requestNoiseRecordingPermission = registerForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) pendingNoiseRecordingKey?.let(::showNoiseRecordingDialog)
+        else requireContext().toast(R.string.noisecomp_permission_denied)
+        pendingNoiseRecordingKey = null
+    }
+
+    private fun showNoiseRecordingDialog(keyRes: Int) {
+        val quiet = keyRes == R.string.key_noisecomp_quiet
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle(if (quiet) R.string.noisecomp_record_quiet else R.string.noisecomp_record_noisy)
+            .setMessage(if (quiet) R.string.noisecomp_record_quiet_message else R.string.noisecomp_record_noisy_message)
+            .setPositiveButton(R.string.noisecomp_record_start) { _, _ -> recordNoise(keyRes) }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    /** Records the surroundings and stores the band levels under [keyRes]; the audio is discarded. */
+    private fun recordNoise(keyRes: Int) {
+        if (noiseRecorder != null) return
+
+        // Exclusive focus makes players pause for the recording and resume afterwards
+        val audioManager = requireContext().getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE).build()
+        if (audioManager.requestAudioFocus(focusRequest) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+            requireContext().toast(R.string.noisecomp_record_failed)
+            return
+        }
+
+        val recorder = MeasurementAudioRecord(NoiseCompensation.SAMPLE_RATE, NoiseCompensation.RECORDING_SECONDS)
+        noiseRecorder = recorder
+        findPreference<Preference>(getString(keyRes))?.summary = getString(R.string.noisecomp_recording)
+
+        lifecycleScope.launch {
+            val levels = try {
+                delay(500) // let players fade out
+                withContext(Dispatchers.IO) { recorder.record()?.let { NoiseCompensation.analyze(it) } }
+            } finally {
+                audioManager.abandonAudioFocusRequest(focusRequest)
+                noiseRecorder = null
+            }
+
+            if (levels == null) {
+                requireContext().toast(R.string.noisecomp_record_failed)
+            } else {
+                preferenceManager.sharedPreferences?.edit()
+                    ?.putString(getString(keyRes), NoiseCompensation.serialize(levels))
+                    ?.apply()
+            }
+            updateNoiseCompensationSummaries()
+        }
+    }
+
+    private fun updateNoiseCompensationSummaries() {
+        val prefs = preferenceManager.sharedPreferences ?: return
+        val recordings = listOf(R.string.key_noisecomp_quiet, R.string.key_noisecomp_noisy).map { keyRes ->
+            val levels = NoiseCompensation.deserialize(prefs.getString(getString(keyRes), "").orEmpty())
+            // Keep the "recording" status when the slider is moved meanwhile
+            if (noiseRecorder == null) {
+                findPreference<Preference>(getString(keyRes))?.summary = getString(
+                    if (levels != null) R.string.noisecomp_recorded else R.string.noisecomp_not_recorded
+                )
+            }
+            levels
+        }
+
+        val (quiet, noisy) = recordings
+        val status = findPreference<Preference>(getString(R.string.key_noisecomp_status)) ?: return
+        if (quiet == null || noisy == null) {
+            status.summary = getString(R.string.noisecomp_status_incomplete)
+            return
+        }
+        val maxBoost = prefs.getFloat(
+            getString(R.string.key_noisecomp_max_boost), NoiseCompensation.DEFAULT_MAX_BOOST_DB
+        )
+        val gains = NoiseCompensation.computeGains(quiet, noisy, maxBoost.toDouble())
+        status.summary = if (gains.all { it == 0.0 }) {
+            getString(R.string.noisecomp_status_no_noise)
+        } else {
+            gains.indices.joinToString("\n") {
+                getString(R.string.noisecomp_status_band, NoiseCompensation.CENTERS[it].roundToInt(), gains[it])
+            }
+        }
+    }
+
     /**
      * Voice Isolation: a preset writes all mix endpoints, editing an endpoint returns the module
      * to Custom. Boost is stored in dB, the engine converts it to the linear voice gain.
@@ -935,6 +1055,7 @@ class PreferenceGroupFragment : PreferenceFragmentCompat(), KoinComponent {
 
     override fun onDestroy() {
         convolverStatusUpdater = null
+        noiseRecorder?.stop()
         super.onDestroy()
         requireContext().unregisterLocalReceiver(receiver)
         prefsApp.unregisterOnSharedPreferenceChangeListener(listener)

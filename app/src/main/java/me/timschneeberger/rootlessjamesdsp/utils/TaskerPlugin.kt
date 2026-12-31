@@ -57,6 +57,7 @@ object TaskerPlugin : KoinComponent {
         Effect(R.string.eq_enable, Constants.PREF_EQ, R.string.key_eq_enable),
         Effect(R.string.peq_enable, Constants.PREF_PEQ, R.string.key_peq_enable),
         Effect(R.string.dyneq_title, Constants.PREF_DYNAMICEQ, R.string.key_dynamiceq_enable),
+        Effect(R.string.noisecomp_enable, Constants.PREF_NOISECOMP, R.string.key_noisecomp_enable),
         Effect(R.string.squig_enable, Constants.PREF_SQUIG, R.string.key_squig_enable),
         Effect(R.string.geq_enable, Constants.PREF_GEQ, R.string.key_geq_enable),
         Effect(R.string.ddc_enable, Constants.PREF_DDC, R.string.key_ddc_enable),

@@ -128,6 +128,11 @@
     <string name="key_peq_bands" translatable="false">peq_bands</string>
     <string name="key_peq_preamp" translatable="false">peq_preamp</string>
 
+    <string name="key_noisecomp_enable" translatable="false">noisecomp_enable</string>
+    <string name="key_noisecomp_quiet" translatable="false">noisecomp_quiet</string>
+    <string name="key_noisecomp_noisy" translatable="false">noisecomp_noisy</string>
+    <string name="key_noisecomp_max_boost" translatable="false">noisecomp_max_boost</string>
+    <string name="key_noisecomp_status" translatable="false">noisecomp_status</string>
     <string name="key_dynamiceq_enable" translatable="false">dynamiceq_enable</string>
     <string name="key_dynamiceq_bands" translatable="false">dynamiceq_bands</string>
     <string name="key_dynamiceq_mix" translatable="false">dynamiceq_mix</string>

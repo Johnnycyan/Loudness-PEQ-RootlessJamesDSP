@@ -179,6 +179,23 @@
     <string name="peq_stability_warning_single">This filter has a pole near the unit circle and may ring — lower Q or shift frequency</string>
 
     <!-- Dynamic EQ -->
+    <string name="noisecomp_enable">Noise compensation</string>
+    <string name="noisecomp_summary">Boosts the frequencies that background noise covers up</string>
+    <string name="noisecomp_record_quiet">Record quiet reference</string>
+    <string name="noisecomp_record_noisy">Record background noise</string>
+    <string name="noisecomp_record_quiet_message">Go somewhere quiet and pause all playback. The microphone records for about 6 seconds.\n\nUse the same microphone and hold the device the same way for both recordings.</string>
+    <string name="noisecomp_record_noisy_message">Pause all playback so that only the surrounding noise is recorded. The microphone records for about 6 seconds.\n\nUse the same microphone and hold the device the same way as for the quiet reference.</string>
+    <string name="noisecomp_record_start">Record</string>
+    <string name="noisecomp_recording">Recording… keep playback paused</string>
+    <string name="noisecomp_recorded">Recorded. Tap to replace.</string>
+    <string name="noisecomp_not_recorded">Not recorded yet</string>
+    <string name="noisecomp_record_failed">Recording failed. Check that microphone access is allowed and no other app is using it.</string>
+    <string name="noisecomp_permission_denied">Microphone permission is required to record</string>
+    <string name="noisecomp_max_boost">Maximum boost</string>
+    <string name="noisecomp_status">Applied boost</string>
+    <string name="noisecomp_status_incomplete">Make both recordings to activate compensation</string>
+    <string name="noisecomp_status_no_noise">None. The background is not noticeably louder than the quiet reference.</string>
+    <string name="noisecomp_status_band">%1$d Hz: +%2$.1f dB</string>
     <string name="dyneq_title">Dynamic EQ</string>
     <string name="dyneq_summary">Frequency-dependent compression and expansion</string>
     <string name="dyneq_bands">Dynamic EQ bands</string>

@@ -46,6 +46,7 @@ class DspFragment : Fragment(), SharedPreferences.OnSharedPreferenceChangeListen
         Triple(R.id.card_eq, Constants.PREF_EQ, R.string.key_eq_enable),
         Triple(R.id.card_peq, Constants.PREF_PEQ, R.string.key_peq_enable),
         Triple(R.id.card_dynamiceq, Constants.PREF_DYNAMICEQ, R.string.key_dynamiceq_enable),
+        Triple(R.id.card_noisecomp, Constants.PREF_NOISECOMP, R.string.key_noisecomp_enable),
         Triple(R.id.card_squig, Constants.PREF_SQUIG, R.string.key_squig_enable),
         Triple(R.id.card_geq, Constants.PREF_GEQ, R.string.key_geq_enable),
         Triple(R.id.card_ddc, Constants.PREF_DDC, R.string.key_ddc_enable),
@@ -143,6 +144,10 @@ class DspFragment : Fragment(), SharedPreferences.OnSharedPreferenceChangeListen
             .replace(
                 R.id.card_dynamiceq, PreferenceGroupFragment.newInstance(Constants.PREF_DYNAMICEQ,
                     R.xml.dsp_dynamiceq_preferences
+                ))
+            .replace(
+                R.id.card_noisecomp, PreferenceGroupFragment.newInstance(Constants.PREF_NOISECOMP,
+                    R.xml.dsp_noisecomp_preferences
                 ))
             .replace(
                 R.id.card_squig, PreferenceGroupFragment.newInstance(Constants.PREF_SQUIG,
